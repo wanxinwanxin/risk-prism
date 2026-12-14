@@ -54,14 +54,14 @@ def _orthogonalize(y: pd.Series, x: pd.Series, mktcap: pd.Series,
 
 
 def _composite(descs: dict[str, pd.Series], mktcap: pd.Series, z: float,
-               fit: pd.Index | None) -> pd.Series:
+               fit: pd.Index | None, robust_z: float | None = 10.0) -> pd.Series:
     """Mean of available descriptor z-scores, re-standardized.
 
     Descriptors are z-scored without the fill-to-zero step so a missing
     tag drops out of the mean instead of pulling the composite toward 0.
     """
     zs = pd.DataFrame({
-        name: standardize(winsorize_z(raw, z=z, fit=fit), mktcap, fit=fit)
+        name: standardize(winsorize_z(raw, z=z, fit=fit, robust_z=robust_z), mktcap, fit=fit)
         for name, raw in descs.items()
     })
     return zs.mean(axis=1, skipna=True)
@@ -92,7 +92,12 @@ def compute_style_exposures(
 
     tickers = close.columns
     fund_df = fund_df.reindex(tickers)
+    # market cap from the filed share count: the ratio descriptors (value,
+    # liquidity, market leverage) need it and stay missing without it
     mktcap = (last_px * fund_df["shares_out"]).where(lambda s: s > 0)
+
+    dollar_vol = (close * volume).loc[:as_of].iloc[-config.liquidity_window_days:]
+    adv = dollar_vol.median()
 
     raw = {}
     raw["size"] = np.log(mktcap)
@@ -138,8 +143,7 @@ def compute_style_exposures(
     raw["beta"] = pd.Series(np.where(ok_obs, beta, np.nan), index=tickers)
     raw["volatility"] = pd.Series(np.where(ok_obs, rvol, np.nan), index=tickers)
 
-    dollar_vol = (close * volume).loc[:as_of].iloc[-config.liquidity_window_days:]
-    turnover = dollar_vol.median() / mktcap
+    turnover = adv / mktcap
     raw["liquidity"] = np.log(turnover.where(turnover > 0))
 
     be = fund_df["book_equity"]
@@ -182,12 +186,13 @@ def compute_style_exposures(
         leverage_descs = {k: impute(v) for k, v in leverage_descs.items()}
         raw["growth"] = impute(raw["growth"])
 
-    raw["value"] = _composite(value_descs, mktcap, config.winsor_z, fit)
-    raw["quality"] = _composite(quality_descs, mktcap, config.winsor_z, fit)
-    raw["leverage"] = _composite(leverage_descs, mktcap, config.winsor_z, fit)
+    z, rz = config.winsor_z, config.winsor_robust_z
+    raw["value"] = _composite(value_descs, mktcap, z, fit, robust_z=rz)
+    raw["quality"] = _composite(quality_descs, mktcap, z, fit, robust_z=rz)
+    raw["leverage"] = _composite(leverage_descs, mktcap, z, fit, robust_z=rz)
 
     exposures = pd.DataFrame(
-        {name: process_exposure(raw[name], mktcap, z=config.winsor_z, fit=fit)
+        {name: process_exposure(raw[name], mktcap, z=z, fit=fit, robust_z=rz)
          for name in STYLE_FACTORS},
         index=tickers,
     )

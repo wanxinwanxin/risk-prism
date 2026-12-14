@@ -87,8 +87,11 @@ class ModelConfig:
     specific_shrink_q: float = 0.1
     specific_shrink_buckets: int = 10
 
-    # Exposure construction
+    # Exposure construction. Winsorization clips at winsor_z std from the
+    # mean, after a robust pre-clip at winsor_robust_z scaled MADs from the
+    # median that only touches gross data errors (v0.10, issue #1).
     winsor_z: float = 3.0
+    winsor_robust_z: float = 10.0
     momentum_skip_days: int = 21
     momentum_window_days: int = 252
     volatility_window_days: int = 252
