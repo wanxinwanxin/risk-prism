@@ -1,6 +1,6 @@
 # PRISM-US-MH methodology
 
-Version `PRISM-US-MH-0.9`. Medium-horizon US equity fundamental factor
+Version `PRISM-US-MH-0.10`. Medium-horizon US equity fundamental factor
 model: **weekly formation, daily estimation** — exposures form on
 Fridays, cross-sectional regressions run on every trading day. All
 parameters live in `riskprism.config.ModelConfig`. A short-horizon
@@ -25,8 +25,11 @@ definition change, hence another cold rebuild. **v0.7 split Market
 Sensitivity (beta) from beta-orthogonalized Residual Volatility** (§12).
 **v0.8 added growth, rebuilt leverage as a composite, and measured and
 rejected dividend yield** (§13). **v0.9 moved industries from FF12 to
-FF30** (§14), taking K to 40. Validation is recomputed from history on
-every build regardless (see Validation below).
+FF30** (§14), taking K to 40. **v0.10 cleaned the market caps and
+fundamentals read from EDGAR** and added pre-publish checks (§18): bad
+share counts had moved the cap weights, collapsed value, and left META
+without a size. Validation is recomputed from history on every build
+regardless (see Validation below).
 
 ## Two universes
 
@@ -38,6 +41,12 @@ class).
   last price ≥ $2, 21-day median dollar volume ≥ $1M, ≥ 26 weeks of
   history, each evaluated at the name's own last traded date (so a stock
   that was liquid before delisting still contributes its history).
+  Foreign private issuers (20-F/40-F filers) are left out, as in the MSCI
+  USA and S&P 500 universes (v0.10): their share count is the ordinary
+  shares while many trade here as ADSs, and EDGAR has no ADS ratio. They
+  are recognized by their share counts — two or more in four years, all
+  on the same day of the year (the annual report's cover at fiscal year
+  end) — and keep exposures in coverage.
 - **Coverage universe** — gets exposures and risk: every name trading
   within 10 days of the build date at ≥ $1. No history requirement — a
   week-old IPO is covered. Risk comes through the factor structure
@@ -84,12 +93,14 @@ second order.
 
 ## Style factors
 
-Raw descriptors, each winsorized at ±3σ (two passes), standardized to
-cap-weighted mean 0 / equal-weighted std 1, missing → 0:
+Raw descriptors, each winsorized at ±3σ (two passes, after a robust
+pre-clip at 10 scaled MADs from the median that only touches gross data
+errors), standardized to cap-weighted mean 0 / equal-weighted std 1,
+missing → 0:
 
 | Factor | Descriptor(s) |
 |---|---|
-| size | ln(market cap) |
+| size | ln(market cap); with no usable share count, ln(cap) predicted from ln(63-day median dollar volume) |
 | value | composite: book/price (book > 0), earnings/price, operating cash flow/price, sales/price |
 | growth | normalized slope of up-to-5 point-in-time annual revenue filings (≥3 fiscal years, industry-median imputed) |
 | momentum | 12-month return skipping the most recent month (252d window, 21d skip) |
@@ -125,7 +136,29 @@ Fundamentals are point-in-time: values are used only after their EDGAR
 `filed` date. Flow concepts — net income, operating cash flow,
 revenues, gross profit, cost of revenue — use annual filings only
 (durations of 300–400 days) to avoid mixing quarterly and cumulative
-XBRL values.
+XBRL values. Each field merges its candidate XBRL concepts per period
+end (the preferred concept wins where both report one), and a value
+whose period ended more than two years before the as-of date is
+missing (v0.10).
+
+Market cap is last price × shares outstanding. The share count is the
+latest plausible one: counts below 100,000 or above 50 billion, and a
+count about 1,000x away from the filer's other recent counts (a scale
+error), are rejected; multi-class filers fall back to the
+weighted-average basic share count behind EPS, which covers all
+classes. Amounts filed in another currency are converted to USD —
+balances at the period-end rate, annual flows at the fiscal year's
+average rate (ECB euro reference rates; the Fed's H.10 for the Taiwan
+dollar) — and amounts in a currency neither publishes are missing.
+Sales growth stays in the reporting currency. Names without a market cap
+(no usable share count) stay out of the cap weights and the
+regressions; only their size exposure uses the dollar-volume fallback.
+
+Every build checks itself before it publishes
+(`riskprism.model.checks`): SPY's style exposures (from its N-PORT
+holdings) within ±0.2, every style varying across 12 mega caps, and
+every mega cap with a non-zero size. A check that fails or cannot run
+stops the weekly workflow before the release and the deploy.
 
 ## Industries
 
