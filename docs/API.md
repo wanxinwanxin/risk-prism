@@ -88,6 +88,16 @@ the holdings (bond and international funds) — by policy no estimate is
 given for a fund that is majorly outside the model's US equity
 universe. Methodology and measured accuracy: DECISIONS.md §17.
 
+### `GET /api/v1/funds/{ticker}/holdings`
+
+The fund's latest N-PORT holdings, resolved to tickers, before any
+model coverage is applied: `weights` (decimals of NAV per ticker),
+`cash_weight`, `other_weight` (non-equity), `unresolved_weight`, the
+holdings date (`as_of`) and the filing URL (`source`). Independent of
+the model build. The weekly build reads SPY's here for its pre-publish
+check (DECISIONS.md §18), because SEC blocks the CI runners. `404` when
+the ticker locates no fund filing.
+
 ### `POST /api/v1/stress-test`
 
 ```json

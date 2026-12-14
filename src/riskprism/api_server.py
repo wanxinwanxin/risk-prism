@@ -281,6 +281,27 @@ def create_app(model: RiskModel | None = None,
             raise HTTPException(
                 502, detail=f"EDGAR unreachable: {type(exc).__name__}") from None
 
+    @app.get("/api/v1/funds/{ticker}/holdings", tags=["portfolio"],
+             summary="A fund's latest N-PORT holdings, resolved to tickers")
+    def fund_holdings(ticker: str) -> dict:
+        """The filed holdings the look-through runs on, before any model
+        coverage is applied: `weights` are decimals of NAV per ticker.
+        Independent of the model build. The weekly build reads SPY's
+        here for its pre-publish check, because SEC blocks the CI
+        runners. `404` when the ticker locates no fund filing."""
+        import requests as _requests
+
+        from riskprism.lookthrough import _default_client
+        try:
+            return _default_client().holdings(ticker).to_dict()
+        except KeyError as exc:
+            raise HTTPException(404, detail=str(exc).strip("'\"")) from None
+        except ValueError as exc:  # EDGAR User-Agent not configured
+            raise HTTPException(503, detail=str(exc)) from None
+        except _requests.RequestException as exc:
+            raise HTTPException(
+                502, detail=f"EDGAR unreachable: {type(exc).__name__}") from None
+
     @app.post("/api/v1/stress-test", tags=["portfolio"],
               summary="Linear P&L estimate under factor shocks")
     def stress_test(req: StressRequest, horizon: str = HorizonQ,
