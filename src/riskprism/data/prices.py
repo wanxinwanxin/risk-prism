@@ -138,8 +138,13 @@ class TiingoProvider:
             return pd.DataFrame(columns=["close", "volume"])
         df = pd.DataFrame(rows)
         df["date"] = pd.to_datetime(df["date"]).dt.tz_localize(None)
+        # The endpoint returns both raw (close, volume) and adjusted
+        # (adjClose, adjVolume) columns. Select the adjusted ones before
+        # renaming, or the frame ends up with duplicate close/volume columns
+        # and the parquet cache write fails (issue #2).
+        df = df.set_index("date")[["adjClose", "adjVolume"]]
         df = df.rename(columns={"adjClose": "close", "adjVolume": "volume"})
-        return df.set_index("date")[["close", "volume"]].sort_index()
+        return df.sort_index()
 
 
 _PROVIDERS = {"yahoo": YahooProvider, "stooq": StooqProvider, "tiingo": TiingoProvider}
