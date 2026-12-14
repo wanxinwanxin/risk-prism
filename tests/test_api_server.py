@@ -295,3 +295,12 @@ def test_registry_endpoint_unavailable(client, monkeypatch):
 
     monkeypatch.setattr(registry, "list_models", boom)
     assert client.get("/api/v1/registry").status_code == 503
+
+
+def test_fund_holdings_endpoint(client):
+    r = client.get("/api/v1/funds/demox/holdings")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["weights"] == {"MSFT": 0.97}
+    assert body["cash_weight"] == 0.03
+    assert client.get("/api/v1/funds/ZZZZ/holdings").status_code == 404
