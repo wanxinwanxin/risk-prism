@@ -603,3 +603,123 @@ low-turnover funds, and the `as_of` date is always reported. The
 look-through vol is a forecast for the *filed* portfolio, not today's.
 Non-US constituents don't map (no US CUSIP) and land in the uncovered
 weight, which is exactly what the coverage gate measures.
+
+## 18. v0.10: market caps and fundamentals from EDGAR, cleaned; pre-publish checks (decided 2026-12-14)
+
+Issue #1 reported three faults in the hosted model (PRISM-US-MH-0.9):
+the value exposure was about −0.01 for every stock, SPY was far from
+centered on several styles (beta −0.80, volatility +1.03, liquidity
++1.66 on the 2026-12-07 build), and META had a size exposure of 0. A
+follow-up comment added share counts tagged in thousands and foreign
+amounts never converted to USD. All of it traced to the EDGAR data, and
+no build had noticed.
+
+**Causes, measured on the `model-2026-12-07` fundamentals store:**
+
+- **Market caps 10x to 1,000x too large.** For foreign filers whose US
+  listing is an ADS (American Depositary Share, one certificate for
+  several ordinary shares), the share count is the ordinary shares
+  while the price is per ADS: LATAM (2,000 shares per ADS) came out at
+  $28T, Banco Santander-Chile at $6T, Toyota at $2.7T. Viking's count
+  was tagged in the wrong scale ($45T). Half of the estimation
+  universe's $178T of cap weight sat on such names, so the cap-weighted
+  centering of every style was centered on them, not on the market.
+- **Market caps of a few dollars.** Placeholder and stale share counts
+  (FOXA and BRUN 1 share, CHWY 100 from a 2019 pre-IPO filing, BRK-B a
+  2011 class A count) gave the value ratios values millions of times too
+  large. The two-pass mean/std winsorization still let them set the std,
+  and every normal name standardized to the same value.
+- **No market cap.** Multi-class filers (META, SPG, DDOG, PINS, HOOD,
+  TOST, V, MA, UPS, CMCSA, …) tag their cover-page share count per class,
+  and EDGAR's company-facts API carries no per-class (dimensional)
+  facts. Missing cap → size 0. Several of them had only a count from
+  before they switched (V and MA from 2010), used as current.
+- **Stale concepts.** The parser took the first concept in each fallback
+  list that had any data, so a filer that moved to a newer tag kept its
+  old series: Apple's revenue stopped in FY2017.
+- **Currencies.** Amounts were read in whatever unit they were filed
+  in; KEP's assets in won over a USD market cap gave value +14.
+
+**Decision.**
+
+1. *Concepts merge per period end* (the preferred tag wins where both
+   report one), and every value whose period ended more than two years
+   before the as-of date is missing.
+2. *Share counts are cleaned* when used: counts below 100,000 or above
+   50 billion are rejected (no exchange lists fewer than 500,000 public
+   shares; NVIDIA's ~24B is the largest US count), and so is a count
+   about 1,000x away from the median of the filer's other recent counts
+   (a scale error, not a split). The weighted-average basic share count
+   behind EPS, which multi-class filers report for all classes together,
+   joins the fallbacks.
+3. *Units are kept* (the store gains a `unit` column) and *amounts in
+   another currency are converted to USD*: balances at the period-end
+   rate, annual flows at the fiscal year's average rate, from the ECB
+   euro reference rates plus the Fed's H.10 Taiwan dollar rate. Sales
+   growth stays in the reporting currency (a ratio). Currencies in
+   neither source (CLP, COP, PEN, ARS, …) are missing. Chosen over
+   leaving non-USD amounts out, which would have cost foreign filers
+   their value, quality and leverage.
+4. *Foreign private issuers leave the estimation universe*, as in the
+   MSCI USA and S&P 500 universes; they keep exposures in coverage.
+   EDGAR has no ADS ratio, so their market caps are not reliable enough
+   to weight the market by. The store keeps no form types, so they are
+   recognized by their share counts: two or more in four years, all on
+   the same day of the year (the 20-F/40-F cover at fiscal year end);
+   domestic filers report one on every 10-Q cover. 295 names on the
+   2026-12-11 cross-section.
+5. *Winsorization gets a robust pre-clip*: values beyond 10 robust
+   standard deviations (scaled MAD, median absolute deviation) from the
+   median are clipped first, then the ±3σ two-pass clip runs as before.
+   Clean data is winsorized exactly as before; a pure median/MAD clip
+   at 3 was measured too and clipped 148 names at the top of beta
+   (vs 13), so it was rejected.
+6. *Size falls back to dollar volume* when no share count is usable:
+   log cap predicted from log 63-day median dollar volume (one
+   cross-sectional OLS on the estimation universe). It feeds the size
+   exposure only. Used as a weight too, it moved SPY's size from +0.19
+   to +0.24, because it underestimates large names that trade little
+   for their size (V $169B, BRK-B $170B), so those names stay out of the
+   cap weights and regressions, as they were.
+7. *Pre-publish checks* (`riskprism.model.checks`): SPY's style
+   exposures within ±0.2 (weights from SPY's N-PORT filing), every style
+   varies across the 12 mega caps, and every mega cap has a non-zero
+   size. `riskprism-build` exits non-zero when a check fails or cannot
+   run, so the weekly workflow stops before it publishes and deploys,
+   and the previous model stays live. SEC blocks GitHub's runners, so
+   the build takes SPY's holdings from the hosted API's new
+   `GET /api/v1/funds/{ticker}/holdings`.
+
+**Evidence** (the 2026-12-11 cross-section rebuilt offline from the
+`model-2026-12-07` fundamentals store and Yahoo prices; SPY weighted by
+its 2026-12-11 holdings):
+
+| | v0.9 (hosted) | v0.10 |
+|---|---|---|
+| SPY size / value / beta / volatility / liquidity / leverage | −0.38 / +0.02 / −0.98 / +1.04 / +1.66 / −0.49 | +0.19 / +0.00 / −0.04 / −0.05 / −0.01 / +0.02 |
+| SPY growth / momentum / quality | +0.09 / −0.13 / −0.16 | −0.02 / +0.01 / +0.14 |
+| value across the 12 mega caps | −0.01 for all | −0.64 (TSLA) to +0.82 (XOM) |
+| META size | 0 | +0.83 (dollar-volume fallback) |
+| estimation-universe cap weight | $178T | $67T |
+
+**Known limits, taken knowingly.**
+
+- *The fundamentals store is frozen since 2026-08-19.* SEC's firewall
+  blocks the CI runners (and this repo's other cloud hosts), so builds
+  run on the prior release's store, which has no units and only the
+  first concept of each list. Items 1, 2, 4, 5 and 6 work on it; the
+  per-class share counts (item 2's new fallback) and the currency
+  conversion (item 3) take effect once a build reads fresh EDGAR data
+  from a machine SEC does not block. Until then, a foreign filer's
+  non-USD amounts are read as USD, and the robust pre-clip bounds the
+  damage (KEP's value is about +3 instead of +14).
+- *Foreign filers' own market caps* still use ordinary shares × ADS
+  price, so their size and value exposures in coverage are off by the
+  ADS ratio. They no longer touch any other name.
+- *SPY's size exposure sits near the tolerance.* SPY leaves out the
+  smaller names of the estimation universe, so its size is structurally
+  positive: +0.19 here, +0.195 with the 40 SPY members that have no
+  usable share count given their SPY-implied caps. The ±0.2 check may
+  fail on size in some weeks with nothing wrong.
+- *Exposure definitions changed*, so the regression history rebuilds
+  cold (`compatible_prior_versions` stays empty).

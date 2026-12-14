@@ -53,7 +53,7 @@ them.
 |---|---|---|
 | `residuals.parquet` | dates × tickers, DatetimeIndex | daily WLS regression residuals for estimation-universe names (capture-forward history) |
 | `asset_meta.parquet` | assets × 6, ticker index | `in_estimation` (bool), `history_weeks`, `specific_blend_weight`, `specific_ts`, `specific_structural`, `industry` |
-| `fundamentals_store.parquet` | long format | distilled point-in-time EDGAR XBRL: `ticker`, `field`, `end`, `filed`, `val` |
+| `fundamentals_store.parquet` | long format | distilled point-in-time EDGAR XBRL: `ticker`, `field`, `end`, `filed`, `val`, and from 0.10 `unit` (ISO currency code, or `shares`; absent in earlier builds, read as USD) |
 | `validation.parquet` | long format | in-loop forecast scores: `date`, `portfolio`, `group`, `forecast_vol_ann`, `realized_ret`, `z`, `realized_vol_ann` |
 | `exposure_history.parquet` | long format | weekly formation exposures: `ticker`, `date`, `mktcap`, then one column per style |
 | `factor_tstats.parquet` | dates × factors, DatetimeIndex | daily WLS t-statistics per factor (the relevance panel) |
