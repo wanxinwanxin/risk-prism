@@ -139,3 +139,13 @@ def test_structural_prior_clipped_to_fit_distribution():
     out = specific_risk(res, X, industries, CFG)
     fit_hi = out.ts_vol.dropna().quantile(0.99) * 1.5
     assert (out.structural.iloc[n_fit:] <= fit_hi + 1e-9).all()
+
+
+def test_size_falls_back_to_dollar_volume_without_a_share_count():
+    close, volume, fund, as_of = _panel()
+    fund.loc["T00", "shares_out"] = np.nan  # META: no usable share count
+    exp, mktcap = compute_style_exposures(close, volume, fund, as_of, CFG)
+    assert exp.loc["T00", "size"] != 0.0
+    # the fallback feeds size only: no cap for weights or ratios
+    assert np.isnan(mktcap["T00"])
+    assert exp.loc["T00", "liquidity"] == 0.0
