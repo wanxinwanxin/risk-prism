@@ -53,6 +53,34 @@ def _orthogonalize(y: pd.Series, x: pd.Series, mktcap: pd.Series,
     return standardize(y - (a + b * x), mktcap, fit=fit).fillna(0.0)
 
 
+def _log_cap_with_fallback(log_cap: pd.Series, adv: pd.Series,
+                           fit: pd.Index | None) -> pd.Series:
+    """log market cap, with a fallback for names that have no usable share count.
+
+    A missing share count would leave a name at size 0, the market
+    average: META reports its count per share class, which EDGAR's
+    company facts leave out, and V, MA, UPS and CMCSA have only counts
+    from before they did the same. The fallback is log cap predicted from
+    log median dollar volume, by one cross-sectional OLS over the ``fit``
+    names that have both. It feeds the size exposure only: it is too
+    noisy to weight by (it underestimates large names that trade little
+    for their size, such as V and BRK-B), so such a name stays out of the
+    cap weights and the regressions, as before.
+    """
+    log_adv = np.log(adv.where(adv > 0)).reindex(log_cap.index)
+    missing = log_cap.isna() & log_adv.notna()
+    if not missing.any():
+        return log_cap
+    ref = log_cap.index.intersection(fit) if fit is not None else log_cap.index
+    ok = log_cap.loc[ref].notna() & log_adv.loc[ref].notna()
+    x, y = log_adv.loc[ref][ok], log_cap.loc[ref][ok]
+    if len(x) < 30 or float(x.var()) == 0:
+        return log_cap
+    b = float(((x - x.mean()) * (y - y.mean())).sum() / ((x - x.mean()) ** 2).sum())
+    a = float(y.mean()) - b * float(x.mean())
+    return log_cap.where(~missing, a + b * log_adv)
+
+
 def _composite(descs: dict[str, pd.Series], mktcap: pd.Series, z: float,
                fit: pd.Index | None, robust_z: float | None = 10.0) -> pd.Series:
     """Mean of available descriptor z-scores, re-standardized.
@@ -100,7 +128,7 @@ def compute_style_exposures(
     adv = dollar_vol.median()
 
     raw = {}
-    raw["size"] = np.log(mktcap)
+    raw["size"] = _log_cap_with_fallback(np.log(mktcap), adv, fit)
 
     skip, window = config.momentum_skip_days, config.momentum_window_days
     if len(pxf) >= window + skip + 1:
