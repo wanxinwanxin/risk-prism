@@ -27,7 +27,7 @@ class ModelConfig:
     version.
     """
 
-    version: str = "PRISM-US-MH-0.9"
+    version: str = "PRISM-US-MH-0.10"
     # Prior versions whose regression/exposure definitions match this one:
     # their factor-return history may be appended to (risk construction on
     # top differs, but validation is recomputed from history every build).
@@ -37,6 +37,9 @@ class ModelConfig:
     # definitions changed on both axes, so prior daily factor returns are
     # not commensurable and the history rebuilds cold (still nearly free:
     # capture-forward history barely exceeds provider lookback).
+    # v0.10 = cleaned EDGAR market caps and fundamentals, robust
+    # winsorization pre-clip, foreign filers out of estimation
+    # (DECISIONS.md §18): exposure definitions changed, history cold again.
     compatible_prior_versions: tuple = ()
     # Exposures form on Fridays; regressions run on every trading day
     # against the week's formation exposures ("weekly formation, daily
