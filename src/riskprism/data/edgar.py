@@ -34,9 +34,14 @@ _UA_HELP = (
     '"my-project you@example.com", or pass user_agent= to EdgarClient.'
 )
 
-# Concept fallbacks, tried in order. Chosen for near-universal coverage
-# across filers rather than accounting precision — see docs/METHODOLOGY.md.
-# ifrs-full entries pick up foreign private issuers (20-F filers).
+# Concept fallbacks, in order of preference. Chosen for near-universal
+# coverage across filers rather than accounting precision — see
+# docs/METHODOLOGY.md. ifrs-full entries pick up foreign private issuers
+# (20-F filers). The candidates are merged per period end (the preferred
+# concept wins where both report one), so a filer that moved to a newer
+# tag keeps a current series: Apple's revenue moved from Revenues to
+# RevenueFromContractWithCustomerExcludingAssessedTax in 2018, and a
+# first-non-empty rule froze it at 2018.
 CONCEPTS = {
     "book_equity": [
         ("us-gaap", "StockholdersEquity"),
@@ -51,6 +56,11 @@ CONCEPTS = {
         ("dei", "EntityCommonStockSharesOutstanding"),
         ("us-gaap", "CommonStockSharesOutstanding"),
         ("ifrs-full", "NumberOfSharesOutstanding"),
+        # Multi-class filers (META, SPG, DDOG, ...) tag their cover-page
+        # count per share class, and the company-facts API carries no
+        # dimensional facts, so they have no current count above. The
+        # weighted-average count behind EPS covers all classes together.
+        ("us-gaap", "WeightedAverageNumberOfSharesOutstandingBasic"),
     ],
     "op_cashflow": [
         ("us-gaap", "NetCashProvidedByUsedInOperatingActivities"),
@@ -82,6 +92,30 @@ CONCEPTS = {
 # point-in-time lookups never mix quarterly and annual magnitudes.
 _DURATION_CONCEPTS = {"net_income", "op_cashflow", "revenues",
                       "gross_profit", "cost_of_revenue", "dividends_paid"}
+
+# Share counts carry the "shares" unit; every other field is an amount of
+# money, kept in one currency per field (see Fundamentals.from_facts).
+SHARE_FIELDS = {"shares_out"}
+MONEY_FIELDS = set(CONCEPTS) - SHARE_FIELDS
+
+# A value whose period ended more than this long before the as-of date is
+# treated as missing: the filer stopped reporting the concept (a stale
+# tag), or the company stopped filing. Annual 20-F data is at most ~16
+# months old when the next report is due.
+MAX_FACT_AGE_DAYS = 730
+
+# Share counts outside this range give no usable US market cap. Below:
+# placeholders (1 share, 100 shares) and counts tagged in thousands; no
+# exchange lists a company with so few shares (NYSE American requires
+# 500,000 publicly held). Above: counts tagged in the wrong scale, and the
+# ordinary shares behind high-ratio ADSs (one LATAM ADS is 2,000 shares);
+# the largest US-listed share count is NVIDIA's ~24 billion.
+MIN_SHARES = 1e5
+MAX_SHARES = 5e10
+# A share count about 1,000x away from the filer's other recent counts is
+# a scale error (tagged in thousands, or thousands tagged as units), not a
+# split: splits and reverse splits are far smaller ratios.
+_SCALE_ERROR_LOG10 = (2.5, 3.5)
 
 
 def default_cache_dir() -> Path:
@@ -260,18 +294,37 @@ class EdgarClient:
                 print(f"[riskprism] bulk {kind}: extracted {n}/{len(missing)} missing companies")
 
 
-def concept_series(facts: dict, taxonomy: str, tag: str, annual_only: bool = False) -> pd.DataFrame:
+_SERIES_COLUMNS = ["end", "filed", "val", "unit"]
+
+
+def _empty_series() -> pd.DataFrame:
+    return pd.DataFrame(columns=_SERIES_COLUMNS)
+
+
+def _is_currency(unit: str) -> bool:
+    """EDGAR tags amounts of money with the ISO code of their currency."""
+    return len(unit) == 3 and unit.isalpha() and unit.isupper()
+
+
+def concept_series(facts: dict, taxonomy: str, tag: str, annual_only: bool = False,
+                   kind: str | None = None) -> pd.DataFrame:
     """Point-in-time series for one XBRL concept.
 
-    Returns columns [end, filed, val] sorted by filed date. ``filed`` is
-    the date the value became publicly known — the as-of lookups use it,
-    not ``end``, to avoid lookahead bias.
+    Returns columns [end, filed, val, unit] sorted by filed date.
+    ``filed`` is the date the value became publicly known — the as-of
+    lookups use it, not ``end``, to avoid lookahead bias. ``kind`` keeps
+    only matching units: ``"money"`` (ISO currency codes) or ``"shares"``;
+    None keeps every unit.
     """
     node = facts.get("facts", {}).get(taxonomy, {}).get(tag)
     if not node:
-        return pd.DataFrame(columns=["end", "filed", "val"])
+        return _empty_series()
     rows = []
-    for unit_entries in node.get("units", {}).values():
+    for unit, unit_entries in node.get("units", {}).items():
+        if kind == "shares" and unit != "shares":
+            continue
+        if kind == "money" and not _is_currency(unit):
+            continue
         for e in unit_entries:
             if "val" not in e or "end" not in e or "filed" not in e:
                 continue
@@ -285,22 +338,110 @@ def concept_series(facts: dict, taxonomy: str, tag: str, annual_only: bool = Fal
                         continue
             rows.append({"end": pd.Timestamp(e["end"]),
                          "filed": pd.Timestamp(e["filed"]),
-                         "val": float(e["val"])})
+                         "val": float(e["val"]),
+                         "unit": unit})
     if not rows:
-        return pd.DataFrame(columns=["end", "filed", "val"])
-    df = pd.DataFrame(rows).drop_duplicates(subset=["end", "filed"])
+        return _empty_series()
+    df = pd.DataFrame(rows).drop_duplicates(subset=["end", "filed", "unit"])
     return df.sort_values(["filed", "end"]).reset_index(drop=True)
 
 
+def merge_candidates(frames: list[pd.DataFrame], money: bool) -> pd.DataFrame:
+    """One series from a field's candidate concepts, in order of preference.
+
+    Every period end takes the most preferred concept that reports it; a
+    concept that is missing or stopped reporting leaves the gap to the
+    next. Amounts of money keep one currency, the one with the most
+    facts: a few 20-F filers add a one-year USD convenience translation
+    next to their home currency, and a series that mixes the two has no
+    usable history.
+    """
+    tagged = [f.assign(_prio=i) for i, f in enumerate(frames) if not f.empty]
+    if not tagged:
+        return _empty_series()
+    df = pd.concat(tagged, ignore_index=True)
+    if money and df["unit"].nunique() > 1:
+        df = df[df["unit"] == df["unit"].value_counts().idxmax()]
+    best = df.groupby("end")["_prio"].transform("min")
+    df = df[df["_prio"] == best].drop(columns="_prio")
+    return df.sort_values(["filed", "end"]).reset_index(drop=True)
+
+
+class _Arrays:
+    """One field's series as numpy arrays, in filing order: the build
+    looks fields up for thousands of names on every formation date, and
+    pandas row filtering per lookup made a cold rebuild too slow for CI."""
+
+    __slots__ = ("end", "filed", "val", "unit")
+
+    def __init__(self, df: pd.DataFrame):
+        end = df["end"].to_numpy(dtype="datetime64[ns]")
+        filed = df["filed"].to_numpy(dtype="datetime64[ns]")
+        order = np.lexsort((end, filed))
+        self.end, self.filed = end[order], filed[order]
+        self.val = df["val"].to_numpy(dtype=float)[order]
+        self.unit = (df["unit"].to_numpy(dtype=object)[order] if "unit" in df
+                     else np.full(len(df), None, dtype=object))
+
+
+_AGE = np.timedelta64(MAX_FACT_AGE_DAYS, "D")
+
+
+def _latest_index(a: _Arrays, mask: np.ndarray) -> int | None:
+    """Row of the latest period end among ``mask``; for that period, the
+    latest filing (rows are in filing order)."""
+    idx = np.flatnonzero(mask)
+    if idx.size == 0:
+        return None
+    e = a.end[idx]
+    return int(idx[e == e.max()][-1])
+
+
+def _visible_mask(a: _Arrays, as_of: pd.Timestamp) -> np.ndarray:
+    """Rows known on ``as_of`` whose period ended within MAX_FACT_AGE_DAYS."""
+    d = np.datetime64(as_of, "ns")
+    return (a.filed <= d) & (a.end >= d - _AGE)
+
+
+def _latest_value(a: _Arrays, as_of: pd.Timestamp) -> int | None:
+    return _latest_index(a, _visible_mask(a, as_of)) if a.val.size else None
+
+
+def _shares_value(a: _Arrays, as_of: pd.Timestamp) -> float:
+    if not a.val.size:
+        return np.nan
+    mask = _visible_mask(a, as_of) & (a.val >= MIN_SHARES) & (a.val <= MAX_SHARES)
+    if mask.sum() >= 3:
+        idx = np.flatnonzero(mask)
+        lg = np.log10(a.val[idx])
+        dev = np.abs(lg - np.median(lg))
+        lo, hi = _SCALE_ERROR_LOG10
+        mask[idx[(dev >= lo) & (dev <= hi)]] = False
+    i = _latest_index(a, mask)
+    return np.nan if i is None else float(a.val[i])
+
+
 def latest_asof(series: pd.DataFrame, as_of: pd.Timestamp) -> float:
-    """Most recent period-end value filed on or before ``as_of``."""
-    if series.empty:
-        return np.nan
-    known = series[series["filed"] <= as_of]
-    if known.empty:
-        return np.nan
-    latest_end = known["end"].max()
-    return float(known[known["end"] == latest_end].iloc[-1]["val"])
+    """Most recent period-end value filed on or before ``as_of``.
+
+    NaN when the latest known period ended more than MAX_FACT_AGE_DAYS
+    before ``as_of`` (a concept the filer no longer reports).
+    """
+    a = _Arrays(series)
+    i = _latest_value(a, as_of)
+    return np.nan if i is None else float(a.val[i])
+
+
+def shares_asof(series: pd.DataFrame, as_of: pd.Timestamp) -> float:
+    """Latest plausible share count filed on or before ``as_of``.
+
+    Drops counts outside [MIN_SHARES, MAX_SHARES] (placeholders, zeros,
+    scale errors, ordinary shares behind high-ratio ADSs) and, among the
+    filer's other recent counts, any count about 1,000x away from their
+    median (a scale error). NaN when no count is left: the market cap is
+    then unknown, which is better than one off by a factor of 1,000.
+    """
+    return _shares_value(_Arrays(series), as_of)
 
 
 class Fundamentals:
@@ -308,22 +449,83 @@ class Fundamentals:
 
     def __init__(self, series: dict[str, pd.DataFrame]):
         self.series = series
+        self._arrays: dict[str, _Arrays] = {}
+
+    def _a(self, field: str) -> _Arrays:
+        a = self._arrays.get(field)
+        if a is None:
+            a = self._arrays[field] = _Arrays(self.series[field])
+        return a
 
     @classmethod
     def from_facts(cls, facts: dict) -> "Fundamentals":
         series = {}
         for field, candidates in CONCEPTS.items():
             annual_only = field in _DURATION_CONCEPTS
-            df = pd.DataFrame(columns=["end", "filed", "val"])
-            for taxonomy, tag in candidates:
-                df = concept_series(facts, taxonomy, tag, annual_only=annual_only)
-                if not df.empty:
-                    break
-            series[field] = df
+            kind = "shares" if field in SHARE_FIELDS else "money"
+            frames = [concept_series(facts, taxonomy, tag, annual_only=annual_only, kind=kind)
+                      for taxonomy, tag in candidates]
+            series[field] = merge_candidates(frames, money=kind == "money")
         return cls(series)
 
-    def asof(self, date: pd.Timestamp) -> dict[str, float]:
-        return {field: latest_asof(df, date) for field, df in self.series.items()}
+    def asof(self, date: pd.Timestamp, fx=None) -> dict[str, float]:
+        """Latest known value of every field as of ``date``.
+
+        Amounts in another currency are converted to USD with ``fx`` (an
+        ``riskprism.data.fx.FxRates``): balances at the rate of their
+        period end, annual flows at the average rate of their fiscal
+        year. Without ``fx``, or without a rate for the currency, they
+        are NaN. Amounts with no recorded unit (stores written before
+        0.10) are taken as USD.
+        """
+        out = {}
+        for field in self.series:
+            a = self._a(field)
+            if field in SHARE_FIELDS:
+                out[field] = _shares_value(a, date)
+                continue
+            i = _latest_value(a, date)
+            if i is None:
+                out[field] = np.nan
+                continue
+            val, unit = float(a.val[i]), a.unit[i]
+            if isinstance(unit, str) and unit and unit != "USD":
+                end = pd.Timestamp(a.end[i])
+                start = end - pd.DateOffset(years=1) if field in _DURATION_CONCEPTS else None
+                val = fx.to_usd(val, unit, end, start) if fx is not None else np.nan
+            out[field] = val
+        return out
+
+    def files_annually(self, date: pd.Timestamp, years: int = 4) -> bool:
+        """True for a foreign private issuer, judged from its share counts.
+
+        Domestic filers report a share count on every 10-Q and 10-K
+        cover, at changing dates. A 20-F or 40-F filer reports one a
+        year, on the annual report's cover, always at its fiscal year
+        end: two or more counts in ``years``, all on the same day of the
+        year. The stored fundamentals keep no form types, so the dates
+        are the evidence that works for every build.
+        """
+        df = self.series.get("shares_out")
+        if df is None or df.empty:
+            return False
+        known = df[(df["filed"] <= date) & (df["end"] >= date - pd.DateOffset(years=years))]
+        ends = pd.to_datetime(known["end"]).drop_duplicates()
+        return len(ends) >= 2 and ends.dt.strftime("%m-%d").nunique() == 1
+
+    def currency(self) -> str | None:
+        """Reporting currency of the amounts of money: an ISO code,
+        ``"mixed"`` when fields disagree, or None when unknown (no money
+        facts, or a store written before units were recorded)."""
+        units: set[str] = set()
+        for field in MONEY_FIELDS:
+            df = self.series.get(field)
+            if df is None or df.empty or "unit" not in df:
+                continue
+            units |= {u for u in df["unit"].dropna().unique() if u}
+        if not units:
+            return None
+        return units.pop() if len(units) == 1 else "mixed"
 
     def history_asof(self, field: str, date: pd.Timestamp,
                      max_periods: int = 5) -> pd.Series:
@@ -332,18 +534,23 @@ class Fundamentals:
         Only filings with ``filed <= date`` are visible; the latest filing
         wins per fiscal period end. Returns up to ``max_periods`` values
         indexed by period end, oldest first — the input for trend
-        descriptors like sales growth.
+        descriptors like sales growth. Empty when the latest period ended
+        more than MAX_FACT_AGE_DAYS before ``date``.
         """
-        df = self.series.get(field)
-        if df is None or df.empty:
+        if field not in self.series or self.series[field].empty:
             return pd.Series(dtype=float)
-        ok = df[df["filed"] <= date]
-        if ok.empty:
+        a = self._a(field)
+        d = np.datetime64(date, "ns")
+        known = a.filed <= d
+        if not known.any():
             return pd.Series(dtype=float)
-        dedup = ok.sort_values("filed").drop_duplicates("end", keep="last")
-        dedup = dedup.sort_values("end")
-        return pd.Series(dedup["val"].to_numpy(dtype=float),
-                         index=pd.to_datetime(dedup["end"]))[-max_periods:]
+        e, v = a.end[known], a.val[known]
+        if e.max() < d - _AGE:
+            return pd.Series(dtype=float)
+        # last filing per period end: first occurrence in reversed order
+        ends, first_rev = np.unique(e[::-1], return_index=True)
+        vals = v[::-1][first_rev]
+        return pd.Series(vals[-max_periods:], index=pd.DatetimeIndex(ends[-max_periods:]))
 
     def to_frame(self, ticker: str) -> pd.DataFrame:
         frames = []
@@ -351,11 +558,13 @@ class Fundamentals:
             if df.empty:
                 continue
             f = df.copy()
+            if "unit" not in f:
+                f["unit"] = None
             f["ticker"], f["field"] = ticker, field
             frames.append(f)
         if not frames:
-            return pd.DataFrame(columns=["ticker", "field", "end", "filed", "val"])
-        return pd.concat(frames)[["ticker", "field", "end", "filed", "val"]]
+            return pd.DataFrame(columns=["ticker", "field", *_SERIES_COLUMNS])
+        return pd.concat(frames)[["ticker", "field", *_SERIES_COLUMNS]]
 
 
 def store_to_frame(store: dict[str, "Fundamentals"]) -> pd.DataFrame:
@@ -364,20 +573,24 @@ def store_to_frame(store: dict[str, "Fundamentals"]) -> pd.DataFrame:
     Distilled from EDGAR XBRL (public domain), so this ships inside the
     model artifacts — which lets CI builds run even when SEC's WAF blocks
     the runner's IP: fundamentals fall back to the prior release's store.
+    ``unit`` is the XBRL unit (ISO currency code or "shares"); stores
+    written before 0.10 have no unit column.
     """
     frames = [f.to_frame(t) for t, f in store.items()]
     frames = [f for f in frames if not f.empty]
     if not frames:
-        return pd.DataFrame(columns=["ticker", "field", "end", "filed", "val"])
+        return pd.DataFrame(columns=["ticker", "field", *_SERIES_COLUMNS])
     return pd.concat(frames, ignore_index=True)
 
 
 def store_from_frame(df: pd.DataFrame) -> dict[str, "Fundamentals"]:
-    empty = pd.DataFrame(columns=["end", "filed", "val"])
+    if "unit" not in df.columns:  # written before 0.10: units unknown
+        df = df.assign(unit=None)
+    empty = _empty_series()
     store: dict[str, Fundamentals] = {}
     for ticker, tdf in df.groupby("ticker"):
         series = {
-            field: fdf[["end", "filed", "val"]].sort_values(["filed", "end"]).reset_index(drop=True)
+            field: fdf[_SERIES_COLUMNS].sort_values(["filed", "end"]).reset_index(drop=True)
             for field, fdf in tdf.groupby("field")
         }
         for field in CONCEPTS:  # fields with no filings round-trip as empty

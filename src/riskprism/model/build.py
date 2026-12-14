@@ -20,6 +20,7 @@ import pandas as pd
 from riskprism.artifacts import load_artifacts, save_artifacts
 from riskprism.config import MARKET_FACTOR, ModelConfig
 from riskprism.data.edgar import EdgarClient, Fundamentals, store_from_frame, store_to_frame
+from riskprism.data.fx import FxRates
 from riskprism.data.prices import get_provider, load_price_panel
 from riskprism.data.universe import (apply_liquidity_filters, candidate_tickers,
                                      coverage_universe, estimation_pool)
@@ -52,6 +53,22 @@ def _sales_growth(fund: "Fundamentals", date: pd.Timestamp) -> float:
         return np.nan
     slope = float(np.polyfit(np.arange(len(y), dtype=float), y, 1)[0])
     return slope / denom
+
+
+def fundamentals_frame(fundamentals: dict[str, Fundamentals], names, date: pd.Timestamp,
+                       fx: FxRates | None = None) -> pd.DataFrame:
+    """Point-in-time FUND_FIELDS for ``names`` as of ``date`` (ticker index),
+    amounts in USD (converted with ``fx``), plus ``currency``: the
+    reporting currency (an ISO code, "mixed", or None when unknown)."""
+    rows = {}
+    for tk in names:
+        f = fundamentals[tk]
+        d = f.asof(date, fx)
+        d["sales_growth"] = _sales_growth(f, date)
+        rows[tk] = d
+    out = pd.DataFrame(rows).T.reindex(index=list(names), columns=FUND_FIELDS).astype(float)
+    out["currency"] = pd.Series({tk: fundamentals[tk].currency() for tk in names}, dtype=object)
+    return out
 
 # Daily lookback needed before the first regression date (momentum window
 # plus skip, with slack for holidays).
@@ -168,6 +185,7 @@ def build_model(
     if n_fallback:
         log(f"fundamentals: {n_live} live from EDGAR, {n_fallback} from prior release "
             "(EDGAR unreachable from this IP)")
+    fx = FxRates.load(verbose=verbose)
 
     # ---- weekly rebalance loop (estimation universe only) ---------------
     estu_idx = pd.Index(estimation)
@@ -193,14 +211,6 @@ def build_model(
             first_regression = max(first_regression, prior_week_starts[-1])
     rebal_dates = [d for d in weekly_close.index if d >= first_regression]
 
-    def fund_asof(names, date):
-        rows = {}
-        for tk in names:
-            d = fundamentals[tk].asof(date)
-            d["sales_growth"] = _sales_growth(fundamentals[tk], date)
-            rows[tk] = d
-        return pd.DataFrame(rows).T.reindex(columns=FUND_FIELDS)
-
     # ---- weekly formation, daily estimation ------------------------------
     # Exposures form on Fridays; a cross-sectional regression runs on every
     # trading day of the following week against those frozen exposures.
@@ -217,7 +227,7 @@ def build_model(
         if not len(days):
             continue
         exposures, mktcap = compute_style_exposures(
-            close[estimation], volume[estimation], fund_asof(estimation, t), t,
+            close[estimation], volume[estimation], fundamentals_frame(fundamentals, estimation, t, fx), t,
             config, industries=industries, fit=estu_idx,
         )
         week_ok = False
@@ -286,7 +296,7 @@ def build_model(
     as_of = weekly_close.index[-1]
 
     cov_exposures, cov_mktcap = compute_style_exposures(
-        close[coverage], volume[coverage], fund_asof(coverage, as_of), as_of,
+        close[coverage], volume[coverage], fundamentals_frame(fundamentals, coverage, as_of, fx), as_of,
         config, industries=industries,
         fit=estu_idx.intersection(coverage),
     )
@@ -321,6 +331,7 @@ def build_model(
         "incremental": bool(prior_artifacts),
         "fundamentals_live": n_live,
         "fundamentals_from_prior": n_fallback,
+        "fx_currencies": len(fx.currencies),
         "n_validation_weeks": int(validation["date"].nunique()) if len(validation) else 0,
         "vra_factor": round(vra_f, 4),
         "vra_specific": round(vra_s, 4),
