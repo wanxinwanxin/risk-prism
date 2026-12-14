@@ -187,6 +187,17 @@ def build_model(
             "(EDGAR unreachable from this IP)")
     fx = FxRates.load(verbose=verbose)
 
+    # Foreign private issuers leave the estimation universe (as in the
+    # MSCI USA and S&P 500 universes); they keep exposures in coverage.
+    # Their share count is the ordinary shares, while many trade here as
+    # ADSs that stand for 2 to 2,000 of them, and EDGAR has no ADS ratio:
+    # their market caps are not reliable enough to weight the market by.
+    foreign = [t for t in estimation if fundamentals[t].files_annually(end)]
+    if foreign:
+        estimation = [t for t in estimation if t not in set(foreign)]
+        log(f"estimation universe: {len(foreign)} foreign private issuers left out, "
+            f"{len(estimation)} names remain")
+
     # ---- weekly rebalance loop (estimation universe only) ---------------
     estu_idx = pd.Index(estimation)
     weekly_close = close[estimation].resample(config.frequency).last()
@@ -331,6 +342,7 @@ def build_model(
         "incremental": bool(prior_artifacts),
         "fundamentals_live": n_live,
         "fundamentals_from_prior": n_fallback,
+        "n_foreign_excluded": len(foreign),
         "fx_currencies": len(fx.currencies),
         "n_validation_weeks": int(validation["date"].nunique()) if len(validation) else 0,
         "vra_factor": round(vra_f, 4),
