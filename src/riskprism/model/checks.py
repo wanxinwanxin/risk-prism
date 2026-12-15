@@ -4,9 +4,12 @@ Issue #1 found three bugs in the hosted model that no build had caught:
 
 - **SPY is centered.** Styles are standardized so that the cap-weighted
   estimation universe has exposure 0 on each. SPY holds most of that
-  market cap, so each of its style exposures must be within ±0.2. A
-  shift means the cap weights are wrong (market caps that are 1,000x
-  too large took over the weights).
+  market cap, so each of its style exposures must be near 0: beyond
+  ±0.2 is a warning, beyond ±0.3 a failure. A large shift means the cap
+  weights are wrong (market caps that are 1,000x too large took over
+  the weights). A small one is expected: SPY leaves out the universe's
+  smaller names, so its size is about +0.2 in a healthy model, and its
+  N-PORT weights can be five months old (DECISIONS.md §18).
 - **Styles vary across the mega caps.** A style with about the same
   exposure for all 12 mega caps has collapsed (value was ~-0.01 for
   every name: a few extreme ratios set its scale).
@@ -14,16 +17,15 @@ Issue #1 found three bugs in the hosted model that no build had caught:
   cap (META had no share count).
 
 ``riskprism-build`` runs them on every build and exits non-zero when one
-fails, so the weekly workflow stops before it publishes and deploys. The
-same checks run against the hosted API every day (the owner's health
-report); the thresholds here match it.
+fails or cannot run, so the weekly workflow stops before it publishes and
+deploys.
 
 SPY's weights come from its latest N-PORT filing (public domain): from
 EDGAR directly when this machine can reach it, otherwise from the hosted
 API, which resolves the same filing. GitHub's runners are blocked by
 SEC's firewall, so the weekly build takes the second path. When neither
-source answers, the SPY check reports as not run and does not fail the
-build: the other two checks still guard it.
+source answers, the SPY check reports as not run, which stops the build
+too: the other two checks cannot see an off-center market.
 """
 
 import argparse
@@ -41,7 +43,8 @@ from riskprism.config import STYLE_FACTORS
 MEGA_CAPS = ["AAPL", "MSFT", "NVDA", "AMZN", "GOOGL", "META",
              "AVGO", "TSLA", "JPM", "XOM", "WMT", "KO"]
 BENCHMARK_FUND = "SPY"
-FUND_TOLERANCE = 0.2
+FUND_WARN = 0.2   # printed as a warning
+FUND_LIMIT = 0.3  # fails the build
 MIN_FUND_COVERAGE = 0.9
 MIN_MEGA_CAP_STD = 0.02
 DEFAULT_API = "https://risk-prism-production.up.railway.app/api/v1"
@@ -52,9 +55,10 @@ class CheckResult:
     name: str
     ok: bool | None  # None: the check could not run
     detail: str = ""
+    warn: bool = False  # passed, but worth a look
 
     def line(self) -> str:
-        flag = {True: "ok", False: "FAIL", None: "SKIP"}[self.ok]
+        flag = {True: "WARN" if self.warn else "ok", False: "FAIL", None: "SKIP"}[self.ok]
         return f"[{flag}] {self.name}" + (f": {self.detail}" if self.detail else "")
 
 
@@ -90,7 +94,7 @@ def fund_weights(ticker: str = BENCHMARK_FUND, use_edgar: bool = True,
 
 def fund_check(exposures: pd.DataFrame, weights: dict[str, float] | None,
                fund: str = BENCHMARK_FUND, source: str = "") -> CheckResult:
-    name = f"{fund} style exposures within ±{FUND_TOLERANCE}"
+    name = f"{fund} style exposures within ±{FUND_LIMIT}"
     if not weights:
         return CheckResult(name, None, f"no holdings ({source})" if source else "no holdings")
     w = pd.Series(weights, dtype=float)
@@ -101,12 +105,16 @@ def fund_check(exposures: pd.DataFrame, weights: dict[str, float] | None,
         return CheckResult(name, False, f"the model covers only {coverage:.0%} of {fund}'s weight")
     wc = w[covered] / w[covered].sum()
     fx = exposures.loc[covered, STYLE_FACTORS].mul(wc, axis=0).sum()
-    off = {s: round(float(fx[s]), 2) for s in STYLE_FACTORS if abs(fx[s]) >= FUND_TOLERANCE}
+    off = {s: round(float(fx[s]), 2) for s in STYLE_FACTORS if abs(fx[s]) >= FUND_LIMIT}
+    near = {s: round(float(fx[s]), 2) for s in STYLE_FACTORS
+            if FUND_WARN <= abs(fx[s]) < FUND_LIMIT}
     values = ", ".join(f"{s} {fx[s]:+.2f}" for s in STYLE_FACTORS)
     detail = f"{values} ({coverage:.0%} covered; {source})" if source else values
     if off:
         detail = f"not centered {off}; {detail}"
-    return CheckResult(name, not off, detail)
+    elif near:
+        detail = f"beyond ±{FUND_WARN} {near}; {detail}"
+    return CheckResult(name, not off, detail, warn=bool(near) and not off)
 
 
 def mega_cap_checks(exposures: pd.DataFrame) -> list[CheckResult]:

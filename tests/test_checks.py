@@ -25,7 +25,7 @@ def test_healthy_model_passes():
     ex = _exposures()
     ex -= ex.mean()  # an equal-weighted fund is centered
     results = [fund_check(ex, _spy(ex)), *mega_cap_checks(ex)]
-    assert all(r.ok for r in results), [r.line() for r in results]
+    assert all(r.ok and not r.warn for r in results), [r.line() for r in results]
     assert not failed(results)
 
 
@@ -35,6 +35,19 @@ def test_shifted_fund_fails():
     ex["beta"] -= 0.8  # issue #1: SPY beta -0.8
     r = fund_check(ex, _spy(ex))
     assert r.ok is False and "beta" in r.detail
+
+
+def test_small_shift_warns_without_failing():
+    ex = _exposures()
+    ex -= ex.mean()
+    ex["size"] += 0.23  # SPY leaves out the small caps: expected
+    r = fund_check(ex, _spy(ex))
+    assert r.ok is True and r.warn and "size" in r.detail
+    assert r.line().startswith("[WARN]")
+    assert not failed([r], strict=True)
+    ex["size"] += 0.1  # 0.33: beyond the limit
+    r = fund_check(ex, _spy(ex))
+    assert r.ok is False and not r.warn
 
 
 def test_low_coverage_fails():
