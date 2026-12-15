@@ -156,7 +156,7 @@ regressions; only their size exposure uses the dollar-volume fallback.
 
 Every build checks itself before it publishes
 (`riskprism.model.checks`): SPY's style exposures (from its N-PORT
-holdings) within ±0.2, every style varying across 12 mega caps, and
+holdings) within ±0.3, with a warning beyond ±0.2, every style varying across 12 mega caps, and
 every mega cap with a non-zero size. A check that fails or cannot run
 stops the weekly workflow before the release and the deploy.
 

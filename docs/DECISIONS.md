@@ -682,7 +682,8 @@ no build had noticed.
    for their size (V $169B, BRK-B $170B), so those names stay out of the
    cap weights and regressions, as they were.
 7. *Pre-publish checks* (`riskprism.model.checks`): SPY's style
-   exposures within ±0.2 (weights from SPY's N-PORT filing), every style
+   exposures within ±0.3, with a warning beyond ±0.2 (weights from SPY's
+   N-PORT filing; see the addendum below for the limit), every style
    varies across the 12 mega caps, and every mega cap has a non-zero
    size. `riskprism-build` exits non-zero when a check fails or cannot
    run, so the weekly workflow stops before it publishes and deploys,
@@ -694,7 +695,7 @@ no build had noticed.
 `model-2026-12-07` fundamentals store and Yahoo prices; SPY weighted by
 its 2026-12-11 holdings):
 
-| | v0.9 (hosted) | v0.10 |
+| | v0.9 code, same inputs | v0.10 |
 |---|---|---|
 | SPY size / value / beta / volatility / liquidity / leverage | −0.38 / +0.02 / −0.98 / +1.04 / +1.66 / −0.49 | +0.19 / +0.00 / −0.04 / −0.05 / −0.01 / +0.02 |
 | SPY growth / momentum / quality | +0.09 / −0.13 / −0.16 | −0.02 / +0.01 / +0.14 |
@@ -719,7 +720,39 @@ its 2026-12-11 holdings):
 - *SPY's size exposure sits near the tolerance.* SPY leaves out the
   smaller names of the estimation universe, so its size is structurally
   positive: +0.19 here, +0.195 with the 40 SPY members that have no
-  usable share count given their SPY-implied caps. The ±0.2 check may
-  fail on size in some weeks with nothing wrong.
+  usable share count given their SPY-implied caps (addendum below).
 - *Exposure definitions changed*, so the regression history rebuilds
   cold (`compatible_prior_versions` stays empty).
+
+### §18 addendum: the SPY check's limit is ±0.3 (decided 2026-12-15)
+
+The evidence above weights SPY by its holdings of the day. The check, and
+the API's look-through, use SPY's latest public N-PORT filing, here the
+2026-09-30 one, in which NVDA is 8.6% of SPY; after a 44% fall it is
+about 5%. With those weights the first full v0.10 build (2026-12-15)
+failed the original ±0.2 limit:
+
+| SPY in v0.10 | size | value | growth | momentum | beta | volatility | liquidity | quality | leverage |
+|---|---|---|---|---|---|---|---|---|---|
+| 2026-09-30 N-PORT weights (CI build) | **+0.23** | −0.02 | +0.11 | +0.02 | +0.15 | −0.10 | +0.10 | **+0.21** | −0.04 |
+| 2026-12-11 weights (offline) | +0.19 | +0.00 | −0.02 | +0.01 | −0.04 | −0.05 | −0.01 | +0.14 | +0.02 |
+
+Neither miss is a data error. Styles are centered on the cap-weighted
+estimation universe. SPY's members hold 86% of its cap, and the other
+14% average −1.55 on size, which puts SPY at about +0.25. Quality also
+rises with size, and the old NVDA weight adds to it.
+
+Changes to the model were measured offline with the same N-PORT weights,
+and none passes ±0.2: clipping at ±3 around the cap-weighted center
+(size +0.35, quality +0.25), no z-clip on size (size +0.25), and
+centering on the largest names that hold 90% or 80% of the cap
+(liquidity +0.20 and +0.28). Choosing a centering universe to suit one
+fund's old weights would be fitting the model to its test.
+
+**Decision: the build fails beyond ±0.3 and warns beyond ±0.2.** Issue
+#1's hosted model (beta −0.80, liquidity +1.66) still fails by a wide margin,
+and a healthy weekly build is not blocked for a whole N-PORT cycle.
+
+One defect showed up here and stays open: the ±3σ clip runs around the
+equal-weighted mean, so the 15 largest names (40% of the cap) all get
+the same size exposure, +0.83.
